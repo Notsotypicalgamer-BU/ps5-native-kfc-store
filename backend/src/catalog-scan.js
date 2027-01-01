@@ -30,6 +30,9 @@ function packageRecord(ref, pkg, firstSeenAt) {
     sizeBytes: pkg.size, minimumFirmware: pkg.minimumFirmware || "",
     packageType: pkg.packageType, metadataStatus: pkg.metadataStatus,
     firstSeenAt,
+    // Relative path (folder/file.pkg) retained so the Store can show where the
+    // package lives without exposing an absolute server path.
+    displayPath: ref.file,
     file: { directory: ref.directory, path: ref.file } };
 }
 

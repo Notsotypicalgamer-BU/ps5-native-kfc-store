@@ -4,6 +4,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const zlib = require("node:zlib");
 const { isDeepStrictEqual } = require("node:util");
 const { loadConfig } = require("./config");
 const { createState } = require("./state");
@@ -67,7 +68,10 @@ function publicGames(games) {
 }
 function publicPackage(pkg) {
   const { file, gameId, ...publicRecord } = pkg;
-  return publicRecord;
+  // Keep the relative folder/file for display (the detail description shows it)
+  // but never expose an absolute path to the console.
+  return file && typeof file.path === "string" ?
+    { ...publicRecord, displayPath: file.path } : publicRecord;
 }
 
 const EDITABLE_GAME_FIELDS = ["title", "description", "genres", "cover", "hero", "hidden"];
@@ -187,11 +191,30 @@ function createApp(config) {
   }
   function projectedGames(source) {
     const manifest = new Map(source.manifest.games.map(game => [game.id, game]));
+    // Display prefix for package paths: relative to /mnt/user so the console
+    // sees e.g. Repos/PS5/FPKG/... and never an absolute server path.
+    const rootRel = config.packageDirectories.length === 1 ?
+      path.relative("/mnt/user", config.packageDirectories[0].path) : "";
     return publicGames(source.games).map(game => {
       const selected = enrichment?.selection(game) || {};
       const original = manifest.get(game.id);
+      // The compiled catalogue drops package paths, but the manifest still has
+      // them: use those to build a display-only relative path.
+      const originals = new Map((original?.packages || []).map(pkg => [pkg.id, pkg]));
+      const withPath = pkg => {
+        const file = originals.get(pkg.id)?.file?.path || pkg.displayPath;
+        if (!file) return pkg;
+        const rel = String(file);
+        const full = rootRel && !rel.startsWith(rootRel + "/") ?
+          `${rootRel}/${rel}` : rel;
+        return { ...pkg, displayPath: full };
+      };
       // An operator-supplied cover or hero always outranks remote art.
       return { ...game,
+        packages: game.packages.map(withPath),
+        base: game.base.map(withPath),
+        updates: game.updates.map(withPath),
+        dlc: game.dlc.map(withPath),
         coverUrl: original?.cover?.directory !== "scanned" && original?.cover ?
           game.coverUrl : selected.coverUrl || game.coverUrl,
         heroUrl: original?.hero?.directory !== "scanned" && original?.hero ?
@@ -210,9 +233,34 @@ function createApp(config) {
   function requireAdmin(req) {
     if (!auth.admin(bearer(req))) error("Admin authentication required", 401);
   }
+  // Registry view reported by the client (registered titles vs folders).
+  const registryCache = new Map();
+  async function consoleRegistryFor(ip) {
+    const hit = registryCache.get(ip);
+    if (hit && Date.now() - hit.at < 15000) return hit.value;
+    const value = { byTitle: {} };
+    try {
+      const res = await fetch(`http://${ip}:19183/registry`,
+        { signal: AbortSignal.timeout(2500) });
+      if (res.ok) {
+        const body = await res.json();
+        for (const entry of body.entries || [])
+          if (entry && typeof entry.titleId === "string")
+            value.byTitle[entry.titleId] = { registered: entry.status === 1,
+              path: entry.path };
+      }
+    } catch { /* client not running */ }
+    registryCache.set(ip, { at: Date.now(), value });
+    dbg("registry", { ip, titles: Object.keys(value.byTitle).length,
+      registered: Object.values(value.byTitle)
+        .filter(entry => entry.registered).length });
+    return value;
+  }
+
+  const projectionCache = new Map();
   function projection(req, paired, source = catalog.read()) {
     const games = projectedGames(source);
-    const envelope = paired ? storeProjection(games, config.origin) :
+    const envelope = paired ? storeProjection(games, config.origin, req.__consoleStatus) :
       guestStoreProjection(games, config.origin);
     if (campaign) envelope.storeSafe = campaign.apply(envelope.storeSafe);
     const version = req.headers["x-kfc-native-layout"];
@@ -423,11 +471,49 @@ function createApp(config) {
     if (route === "/api/store/projection" && method === "GET") {
       requireConsole(req);
       if (url.search) error("Store projection takes no query");
+      // The client re-fetches this every few seconds; memoise briefly and
+      // gzip when the client accepts it, so the poll is cheap and the view
+      // rebuild is short.
+      const cacheKey = String(req.headers["x-kfc-native-layout"] || "") +
+        "|" + state.read().catalogRevision;
+      const cached = projectionCache.get(cacheKey);
+      dbg("projection_request", { ip, nativeLayout: version || "",
+        acceptEncoding: String(req.headers["accept-encoding"] || ""),
+        ifNoneMatch: String(req.headers["if-none-match"] || ""),
+        hit: !!(cached && Date.now() - cached.at < 2500) });
+      if (cached && Date.now() - cached.at < 2500) {
+        if (req.headers["if-none-match"] === cached.etag) {
+          res.writeHead(304, cached.headers);
+          return res.end();
+        }
+        res.writeHead(200, { ...cached.headers,
+          ...(req.headers["accept-encoding"] || "").includes("gzip") ?
+            { "Content-Encoding": "gzip" } : {} });
+        return res.end((req.headers["accept-encoding"] || "").includes("gzip") ?
+          zlib.gzipSync(cached.buffer) : cached.buffer);
+      }
+      req.__consoleStatus = await consoleRegistryFor(ip);
       const { envelope, revision, layoutSource } = projection(req, true);
-      return send(res, 200, envelope, revision === undefined ? {} :
-        { "X-KFC-Layout-Revision": String(revision),
-          ...(layoutSource ? { "X-KFC-Layout-Source": layoutSource } : {}),
-          Vary: "X-KFC-Native-Layout" });
+      const body = JSON.stringify(envelope);
+      const buffer = Buffer.from(body, "utf8");
+      const etag = 'W/"' + crypto.createHash("sha256").update(body).digest("hex").slice(0, 32) + '"';
+      const headers = {
+        ETag: etag,
+        ...(revision === undefined ? {} :
+          { "X-KFC-Layout-Revision": String(revision) }),
+        ...(layoutSource ? { "X-KFC-Layout-Source": layoutSource } : {}),
+        Vary: "X-KFC-Native-Layout"
+      };
+      projectionCache.set(cacheKey, { at: Date.now(), etag, headers, buffer });
+      const gzip = (req.headers["accept-encoding"] || "").includes("gzip");
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, headers);
+        return res.end();
+      }
+      res.writeHead(200, { ...headers,
+        "Content-Type": "application/json; charset=utf-8",
+        ...(gzip ? { "Content-Encoding": "gzip" } : {}) });
+      return res.end(gzip ? zlib.gzipSync(buffer) : buffer);
     }
     if (route === "/api/auth/me" && method === "GET") {
       const user = requireConsole(req);

@@ -144,27 +144,73 @@ function component(gameId, type, role, x, y, width, height, attributes, language
   };
 }
 
-function packageDescriptionFor(pkg, game, kind) {
+function packageIdentityLine(pkg) {
+  const facts = [];
+  const gb = Number.isSafeInteger(pkg.sizeBytes) && pkg.sizeBytes > 0 ?
+    (pkg.sizeBytes / (1024 ** 3)).toFixed(2) + " GB" : "";
+  if (gb) facts.push(gb);
+  const region = typeof pkg.contentId === "string" ?
+    ({ UP: "US", EP: "EU", JP: "JP", AS: "ASIA", KO: "KR" }[
+      pkg.contentId.slice(0, 2).toUpperCase()] || pkg.contentId.slice(0, 2)) : "";
+  if (region) facts.push(region);
+  if (typeof pkg.packageType === "string" && pkg.packageType)
+    facts.push(pkg.packageType.toLowerCase() === "fake" ? "FPKG" :
+      pkg.packageType.toUpperCase());
+  if (typeof pkg.version === "string" && pkg.version) facts.push("v" + pkg.version);
+  if (typeof pkg.minimumFirmware === "string" && pkg.minimumFirmware)
+    facts.push("FW " + pkg.minimumFirmware + "+");
+  else if (pkg.platform)
+    // Infer only when the PKG carries no minimum firmware, and say so.
+    facts.push("FW " + (pkg.platform === "PS4" ? "4.03" : "9.00") + "+ (est)");
+  if (typeof pkg.contentId === "string" && pkg.contentId)
+    facts.push(pkg.contentId);
+  const displayPath = typeof pkg.displayPath === "string" ? pkg.displayPath :
+    (typeof pkg.file?.path === "string" ? pkg.file.path : "");
+  if (displayPath) facts.push(displayPath);
+  return facts.join("  •  ").slice(0, 400);
+}
+
+function consoleMark(pkg, status) {
+  if (!status || !status.byTitle) return "";
+  const record = status.byTitle[pkg.titleId];
+  if (!record) return "";
+  if (record.registered) return "INSTALLED\n";
+  return "ORPHANED - files remain, not registered\n";
+}
+
+function packageDescriptionFor(pkg, game, kind, consoleStatus = null) {
+  const mark = consoleMark(pkg, consoleStatus);
+  const identity = packageIdentityLine(pkg);
   const packageDescription = optionalText(pkg.description, 700);
-  if (kind === "base") return packageDescription || game.description;
+  if (kind === "base")
+    return mark + [identity, packageDescription || game.description].filter(Boolean).join("\n\n");
   const context = kind === "update" ? `Update package for ${game.title}.` :
     `Add-on package for ${game.title}.`;
   if (!packageDescription || packageDescription.replace(/\s+/g, " ") ===
       game.description?.replace(/\s+/g, " ")) return context;
-  return `${context} ${packageDescription}`.slice(0, 700);
+  return mark + `${context} ${packageDescription}`.slice(0, 640);
 }
 
-function packageEntriesFor(raw, game) {
+function packageEntriesFor(raw, game, consoleStatus = null) {
   const records = Array.isArray(raw.packages) ? raw.packages.map(pkg => ({ pkg })) :
     [
       ...(Array.isArray(raw.base) ? raw.base.map(pkg => ({ pkg, kind: "base" })) : []),
       ...(Array.isArray(raw.updates) ? raw.updates.map(pkg => ({ pkg, kind: "update" })) : []),
       ...(Array.isArray(raw.dlc) ? raw.dlc.map(pkg => ({ pkg, kind: "dlc" })) : [])
     ];
+  // One tile per game: updates and add-ons would push the native projection
+  // past its 128 KiB ceiling, and the base package is what people install.
+  const kindOf = record => String(record.pkg?.type || record.pkg?.kind ||
+    record.kind || "").toLowerCase();
+  const visibleRecords = records.some(record => kindOf(record) === "base") ?
+    records.filter(record => kindOf(record) === "base") : records;
+  // Hidden sibling packages still matter to the user: surface how many exist.
+  const extraUpdates = records.filter(record => kindOf(record) === "update").length;
+  const extraDlc = records.filter(record => kindOf(record) === "dlc").length;
   const seenKind = { base: 0, update: 0, dlc: 0 };
   const baseCount = records.filter(({ pkg, kind: groupKind }) =>
     String(pkg?.type || pkg?.kind || groupKind || "").toLowerCase() === "base").length;
-  return records.map(({ pkg, kind: groupKind }) => {
+  return visibleRecords.map(({ pkg, kind: groupKind }) => {
     if (!pkg || typeof pkg !== "object" || Array.isArray(pkg) ||
         typeof pkg.id !== "string" || !PACKAGE_ID.test(pkg.id)) {
       throw new TypeError("each KFC package ID must be exactly 24 lowercase hex characters");
@@ -198,8 +244,28 @@ function packageEntriesFor(raw, game) {
       platform: ["PS4", "PS5"].includes(pkg.platform) ? pkg.platform : game.platform,
       coverUrl: game.coverUrl,
       heroUrl: game.heroUrl,
-      description: packageDescriptionFor(pkg, game, kind),
-      genres: game.genres
+      description: packageDescriptionFor(pkg, game, kind, consoleStatus),
+      genres: game.genres,
+      // Shown on the detail page so the user can match the tile to the file
+      // on the server.
+      packageVersion: version,
+      packageSizeBytes: Number.isSafeInteger(pkg.sizeBytes) ? pkg.sizeBytes : 0,
+      packageFileName: typeof pkg.file?.path === "string" ?
+        pkg.file.path.split(/[\/]/).pop() : "",
+      packageTitleId: typeof pkg.titleId === "string" ? pkg.titleId : "",
+      packageContentId: typeof pkg.contentId === "string" ? pkg.contentId : "",
+      packageMinimumFirmware: typeof pkg.minimumFirmware === "string" ?
+        pkg.minimumFirmware : "",
+      packageType: typeof pkg.packageType === "string" ? pkg.packageType : "",
+      packageExtraUpdates: extraUpdates,
+      packageExtraDlc: extraDlc,
+      // "UP" / "EP" / "JP" prefix of the content id is the region code.
+      packageRegion: typeof pkg.contentId === "string" ?
+        ({ UP: "US", EP: "EU", JP: "JP", AS: "ASIA", KO: "KR" }[
+          pkg.contentId.slice(0, 2).toUpperCase()] || pkg.contentId.slice(0, 2)) : "",
+      packageLocation: typeof pkg.file?.path === "string" ?
+        (pkg.file.path.split("/").slice(-2, -1)[0] ||
+          pkg.file.path.split("\\").slice(-2, -1)[0] || "") : ""
     };
   });
 }
@@ -223,6 +289,18 @@ function productFromEntry(entry, country, language) {
     ...(entry.description ? { description: entry.description } : {}),
     ...(entry.genres?.length ? { genres: entry.genres } : {}),
     ...(entry.kind ? { packageKind: entry.kind } : {}),
+    ...(entry.packageVersion ? { packageVersion: entry.packageVersion } : {}),
+    ...(entry.packageSizeBytes ? { packageSizeBytes: entry.packageSizeBytes } : {}),
+    ...(entry.packageFileName ? { packageFileName: entry.packageFileName } : {}),
+    ...(entry.packageTitleId ? { packageTitleId: entry.packageTitleId } : {}),
+    ...(entry.packageContentId ? { packageContentId: entry.packageContentId } : {}),
+    ...(entry.packageMinimumFirmware ?
+      { packageMinimumFirmware: entry.packageMinimumFirmware } : {}),
+    ...(entry.packageType ? { packageType: entry.packageType } : {}),
+    ...(entry.packageRegion ? { packageRegion: entry.packageRegion } : {}),
+    ...(entry.packageLocation ? { packageLocation: entry.packageLocation } : {}),
+    ...(entry.packageExtraUpdates ? { packageExtraUpdates: entry.packageExtraUpdates } : {}),
+    ...(entry.packageExtraDlc ? { packageExtraDlc: entry.packageExtraDlc } : {}),
     media: { videos: [], images }
   };
 }
@@ -240,7 +318,8 @@ function projectCatalog(rawGames, {
   language = "en-GB",
   age = 18,
   offset = 0,
-  limit = 20
+  limit = 20,
+  consoleStatus = null
 } = {}) {
   if (!Array.isArray(rawGames) || rawGames.length > 100000) {
     throw new TypeError("games must be an array of at most 100000 entries");
@@ -252,7 +331,7 @@ function projectCatalog(rawGames, {
   if (!["packages", "games"].includes(entryMode)) {
     throw new TypeError("entryMode must be packages or games");
   }
-  const entries = entryMode === "packages" ? rawGames.flatMap((raw, i) => packageEntriesFor(raw, games[i])) :
+  const entries = entryMode === "packages" ? rawGames.flatMap((raw, i) => packageEntriesFor(raw, games[i], consoleStatus)) :
     games.map(game => ({ ...game, gameId: game.id,
       productId: syntheticProductId(game.id, "game-product") }));
   if (new Set(entries.map(entry => entry.productId)).size !== entries.length) {

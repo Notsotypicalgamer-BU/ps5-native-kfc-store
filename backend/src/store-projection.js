@@ -19,6 +19,10 @@ function fitsNativeV1(snapshot) {
 // descriptions before falling back to ordinary art for campaign cards.
 function nativeV1Snapshot(storeSafe, layout) {
   const snapshot = { ...storeSafe, nativeStoreLayout: layout };
+  if (!fitsNativeV1(snapshot))
+    console.warn(`native snapshot too large: total=${JSON.stringify(snapshot).length} ` +
+      `storeSafe=${JSON.stringify(storeSafe).length} layout=${JSON.stringify(layout).length} ` +
+      `products=${(storeSafe.categoryPages || []).reduce((n, p) => n + (p.products?.length || 0), 0)}`);
   if (fitsNativeV1(snapshot)) return snapshot;
   for (const max of [240, 80, 0, -1]) {
     const pages = storeSafe.categoryPages.map(page => ({ ...page,
@@ -45,11 +49,11 @@ function nativeV1Snapshot(storeSafe, layout) {
 // Called only after catalog.read authentication. Return the visual response
 // and the selection table separately so the native caller can keep package
 // IDs out of the Store executor.
-function storeProjection(games, origin) {
+function storeProjection(games, origin, consoleStatus = null) {
   if (!Array.isArray(games) || !games.length) {
     throw Object.assign(new Error("No Store packages are indexed"), { status: 409 });
   }
-  const first = projectCatalog(games, { origin, offset: 0, limit: PAGE_SIZE });
+  const first = projectCatalog(games, { origin, offset: 0, limit: PAGE_SIZE, consoleStatus });
   const total = first.categoryResponse.totalNumProducts;
   if (!total || total > MAX_PACKAGES) {
     throw Object.assign(new Error("Store package count is outside the supported range"),
@@ -57,7 +61,7 @@ function storeProjection(games, origin) {
   }
   const categoryPages = [first.categoryResponse];
   for (let offset = PAGE_SIZE; offset < total; offset += PAGE_SIZE) {
-    const page = projectCatalog(games, { origin, offset, limit: PAGE_SIZE });
+    const page = projectCatalog(games, { origin, offset, limit: PAGE_SIZE, consoleStatus });
     categoryPages.push(page.categoryResponse);
   }
   return {
