@@ -101,6 +101,7 @@
     (defined(HBT_STORE_NATIVE_LOGIN) && HBT_STORE_NATIVE_LOGIN) || \
     (defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE)
 #include "store_live_visual_loopback.hpp"
+#include "store_app_registry.hpp"
 #endif
 #endif
 #if (!defined(HBT_STORE_RESIDENT_VISUAL) || !HBT_STORE_RESIDENT_VISUAL) && \
@@ -9364,6 +9365,7 @@ void keep_alive(bool allow_store_helper = false) {
     (defined(HBT_STORE_WORKER_EVAL_UNSAFE) && HBT_STORE_WORKER_EVAL_UNSAFE)
   std::array<char, 37> active_login_detail{};
 #endif
+  (void)homebrew_tab::start_store_app_registry_listener(19183);
   homebrew_tab::StoreLiveVisualLoopbackListener login_status_listener(
       g_store_live_visual);
 #if defined(HBT_STORE_NATIVE_DYNAMIC_CANDIDATE) && HBT_STORE_NATIVE_DYNAMIC_CANDIDATE

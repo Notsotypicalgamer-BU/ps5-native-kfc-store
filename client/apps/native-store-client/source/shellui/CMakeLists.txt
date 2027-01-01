@@ -913,6 +913,7 @@ if(HOMEBREW_TAB_ENABLE_STORE_LIVE_VISUAL_LOOPBACK OR
    HOMEBREW_TAB_ENABLE_STORE_NATIVE_LOGIN OR
    HOMEBREW_TAB_ENABLE_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE)
   target_sources(HomebrewTabShell PRIVATE store_live_visual_loopback.cpp)
+  target_sources(HomebrewTabShell PRIVATE store_app_registry.cpp)
   target_link_libraries(HomebrewTabShell PRIVATE SceNet)
 endif()
 if(HOMEBREW_TAB_ENABLE_STORE_LIVE_VISUAL_LOOPBACK)
